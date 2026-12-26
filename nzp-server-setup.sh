@@ -76,6 +76,16 @@ if [[ ! -f $CONF ]]; then
 #        Clients MUST run the same NZ:P nightly build as the server.
 # fte  = docs' FTEQW server for the desktop/web FTE builds (PORT 27500).
 ENGINE=vril
+# --- Map rotation (vril only) -------------------------------------------
+# Off by default. When ON, after a game ends and the server empties it restarts
+# on the next map. Not all maps are stable, so only maps you list are used.
+# List lives in /var/lib/nzp-server/config/map-rotation.txt (one map per line,
+# # comments; edits apply live, no restart). If that file is absent,
+# MAP_ROTATION below is used. Unknown maps are skipped with a log warning.
+ROTATION_ENABLED=0
+ROTATION_ORDER=sequential      # sequential | random
+MAP_ROTATION="ndu 4all"
+ROTATION_POLL_SECONDS=5
 # Max players (vril only)
 MAX_PLAYERS=4
 # (fte only) native = desktop UDP, web = browser WebSocket/TCP
@@ -126,6 +136,33 @@ EOF
     chmod 600 "$CONF"
 fi
 
+if [[ ! -f $DATA_DIR/config/map-rotation.txt ]]; then
+    cat > "$DATA_DIR/config/map-rotation.txt" <<'EOF'
+# Maps for rotation (used when ROTATION_ENABLED=1). One per line; edits apply live.
+# Uncomment the maps you trust. Stability of each map is untested - try them first
+# with:  connect to the server, or set MAP= in the conf and recreate.
+ndu
+4all
+#hangar
+#lexi_facility
+#lexi_house
+#lexi_overlook
+#lexi_temple
+#nzp_warehouse
+#nzp_warehouse2
+#wahnsinn
+#fegefeuer
+#dung3on
+#bunker-defense
+#boxxer
+#loop
+#b1oodv3
+#b1oodv4
+#christmas_special
+#nzp_xmas2
+EOF
+fi
+
 # --------------------------------------------------------------------------
 # 3. Image build context
 # --------------------------------------------------------------------------
@@ -142,6 +179,7 @@ RUN apt-get update \
  && useradd -u 1000 -m -s /usr/sbin/nologin nzp \
  && mkdir /data && chown nzp:nzp /data
 COPY --chmod=755 nzp-update.sh /usr/local/bin/nzp-update
+COPY --chmod=755 nzp-rotate.sh /usr/local/bin/nzp-rotate
 COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
 USER nzp
 ENV NZP_DATA=/data SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy
@@ -296,6 +334,91 @@ case $cmd in
 esac
 EOF
 
+# ---- map rotation helper ---------------------------------------------------
+cat > "$INSTALL_DIR/nzp-rotate.sh" <<'EOF'
+#!/usr/bin/env bash
+# nzp-rotate - map rotation helper for the vril engine.
+#   nzp-rotate list  <gamedir>                 valid maps from the rotation list
+#   nzp-rotate start <gamedir> <default-map>   map to launch with
+#   nzp-rotate watch <gamedir> <engine-pid>    background watcher
+# The engine's stdin console is not usable, so the watcher polls the server with
+# a Quake server-info query. When players were present and the server becomes empty
+# (game over / everyone left) it records the next map and stops the engine; the
+# entrypoint supervisor relaunches it on that map.
+# Map list: $DATA/config/map-rotation.txt (re-read live) or MAP_ROTATION (space separated).
+set -u
+DATA=${NZP_DATA:-/data}
+STATE=$DATA/state-${ENGINE:-vril}
+LIST=$DATA/config/map-rotation.txt
+PORT=${PORT:-26000}
+POLL=${ROTATION_POLL_SECONDS:-5}
+log() { echo "[rotate] $*" >&2; }
+
+maps() {  # maps <gamedir>
+    local m raw
+    if [[ -f $LIST ]]; then raw=$(sed 's/#.*//' "$LIST"); else raw=${MAP_ROTATION:-}; fi
+    for m in $raw; do
+        if [[ -f $1/nzp/maps/$m.bsp ]]; then echo "$m"; else log "skipping '$m' (no nzp/maps/$m.bsp)"; fi
+    done
+}
+
+probe() {  # prints "<map> <players>" or nothing
+    local hex b i f=0 cur="" map="" players=""
+    exec 4<>"/dev/udp/127.0.0.1/$PORT" 2>/dev/null || return 1
+    printf '\x80\x00\x00\x0c\x02QUAKE\x00\x03' >&4
+    hex=$(timeout 2 dd bs=512 count=1 <&4 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+    exec 4<&- 4>&-
+    [[ ${#hex} -gt 12 ]] || return 1
+    # 4-byte header + 0x83, then NUL-terminated address, hostname, map, then players byte
+    for ((i=10; i<${#hex}; i+=2)); do
+        b=${hex:i:2}
+        if ((f<3)); then
+            if [[ $b == 00 ]]; then ((f==2)) && map=$cur; cur=""; ((f++))
+            else cur+=$(printf "\\x$b"); fi
+        else players=$((16#$b)); break; fi
+    done
+    [[ -n $map && -n $players ]] && echo "$map $players"
+}
+
+next_map() {  # next_map <gamedir> <current>
+    local -a list; mapfile -t list < <(maps "$1")
+    local n=${#list[@]} idx cur=-1 i
+    ((n)) || return 1
+    if [[ ${ROTATION_ORDER:-sequential} == random ]]; then
+        idx=$((RANDOM % n))
+        if ((n>1)) && [[ ${list[idx]} == "$2" ]]; then idx=$(((idx+1) % n)); fi
+    else
+        for i in "${!list[@]}"; do [[ ${list[i]} == "$2" ]] && cur=$i; done
+        idx=$(((cur+1) % n))
+    fi
+    echo "${list[idx]}"
+}
+
+case ${1:-} in
+    list)  maps "$2" ;;
+    start) # resume the last map if it is still in the list, else the default
+        mkdir -p "$STATE"; last=$(cat "$STATE/current_map" 2>/dev/null || true)
+        if [[ -n $last ]] && maps "$2" 2>/dev/null | grep -qx "$last"; then echo "$last"; else echo "$3"; fi ;;
+    watch)
+        game=$2; epid=$3; had=0; mkdir -p "$STATE"
+        while kill -0 "$epid" 2>/dev/null; do
+            sleep "$POLL"
+            read -r map players < <(probe) || continue
+            [[ -n ${players:-} ]] || continue
+            if ((players > 0)); then had=1; continue; fi
+            ((had)) || continue
+            had=0
+            nm=$(next_map "$game" "$map") || { log "rotation list has no valid maps"; continue; }
+            [[ $nm == "$map" ]] && continue
+            log "server empty on '$map' -> next map '$nm'"
+            echo "$nm" > "$STATE/next_map"
+            kill "$epid" 2>/dev/null
+            break
+        done ;;
+    *) echo "usage: nzp-rotate list|start|watch" >&2; exit 1 ;;
+esac
+EOF
+
 # ---- container entrypoint ---------------------------------------------------
 cat > "$INSTALL_DIR/entrypoint.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -317,16 +440,43 @@ shopt -s nullglob; for f in "$DATA"/config/*.cfg; do cp -f "$f" "$GAME/nzp/"; do
 
 if [[ $ENGINE == vril ]]; then
     SERVER_HOSTNAME=${SERVER_HOSTNAME// /_}   # engine splits the command line on spaces
-    args=(-dedicated "${MAX_PLAYERS:-4}" -port "${PORT:-26000}"
-          +hostname "${SERVER_HOSTNAME:-NZP_Docker_Server}")
-    [[ -f $GAME/nzp/extra.cfg ]] && args+=(+exec extra.cfg)
-    # shellcheck disable=SC2206
-    [[ -n ${EXTRA_ARGS:-} ]] && args+=(${EXTRA_ARGS})
-    args+=(+map "${MAP:-ndu}")
-    cd "$GAME"
-    echo "[entrypoint] starting: ./nzportable64 ${args[*]}"
     unset DISPLAY WAYLAND_DISPLAY
-    exec ./nzportable64 "${args[@]}"
+    cd "$GAME"
+    build_args() {   # build_args <map>
+        args=(-dedicated "${MAX_PLAYERS:-4}" -port "${PORT:-26000}"
+              +hostname "${SERVER_HOSTNAME:-NZP_Docker_Server}")
+        [[ -f $GAME/nzp/extra.cfg ]] && args+=(+exec extra.cfg)
+        # shellcheck disable=SC2206
+        [[ -n ${EXTRA_ARGS:-} ]] && args+=(${EXTRA_ARGS})
+        args+=(+map "$1")
+    }
+    if [[ ${ROTATION_ENABLED:-0} != 1 ]]; then
+        build_args "${MAP:-ndu}"
+        echo "[entrypoint] starting: ./nzportable64 ${args[*]}"
+        exec ./nzportable64 "${args[@]}"
+    fi
+
+    # Map rotation: supervise the engine; a watcher stops it when the server
+    # empties after a game and we relaunch on the next map in the list.
+    state=$DATA/state-$ENGINE; mkdir -p "$state"
+    stop=0; epid=""
+    trap 'stop=1; [[ -n $epid ]] && kill "$epid" 2>/dev/null' TERM INT
+    echo "[entrypoint] map rotation ON (${ROTATION_ORDER:-sequential}); maps: $(nzp-rotate list "$GAME" 2>/dev/null | tr '\n' ' ')"
+    while ((!stop)); do
+        map=$(nzp-rotate start "$GAME" "${MAP:-ndu}")
+        echo "$map" > "$state/current_map"; rm -f "$state/next_map"
+        build_args "$map"
+        echo "[entrypoint] starting: ./nzportable64 ${args[*]}"
+        ./nzportable64 "${args[@]}" & epid=$!
+        nzp-rotate watch "$GAME" "$epid" & wpid=$!
+        wait "$epid" || true
+        kill "$wpid" 2>/dev/null || true; epid=""
+        ((stop)) && break
+        if [[ -f $state/next_map ]]; then echo "[entrypoint] rotating to $(cat "$state/next_map")"
+            cp "$state/next_map" "$state/current_map"
+        else echo "[entrypoint] engine exited unexpectedly; restarting in 3s" >&2; sleep 3; fi
+    done
+    exit 0
 fi
 
 case ${MODE:-native} in
@@ -377,7 +527,7 @@ recreate() {
     else net=(-p "${PORT}:${PORT}/${proto}"); fi
     docker run -d --name "$NAME" --init --restart unless-stopped "${net[@]}" \
         -v "$DATA_DIR:/data" \
-        -e ENGINE -e MAX_PLAYERS -e VRIL_REPO -e VRIL_TAG -e MODE -e PORT -e MAP -e SERVER_HOSTNAME -e SV_PUBLIC -e EXTRA_ARGS -e AUTO_UPDATE \
+        -e ENGINE -e MAX_PLAYERS -e ROTATION_ENABLED -e ROTATION_ORDER -e MAP_ROTATION -e ROTATION_POLL_SECONDS -e VRIL_REPO -e VRIL_TAG -e MODE -e PORT -e MAP -e SERVER_HOSTNAME -e SV_PUBLIC -e EXTRA_ARGS -e AUTO_UPDATE \
         -e ENGINE_REPO -e ENGINE_TAG -e CONTENT_REPO -e CONTENT_TAG -e CONTENT_ASSET -e GITHUB_TOKEN \
         "$IMAGE" >/dev/null
     if [[ ${OPEN_FIREWALL:-1} == 1 ]] && command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then

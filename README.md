@@ -17,11 +17,17 @@ You never need to redeploy the script to update.
   Clients must run the same NZ:P nightly build as the server.
 - `ENGINE=fte`: the FTEQW dedicated server from the docs for desktop/web clients (UDP 27500 / WebSocket).
 
+## Map rotation (vril, off by default)
+Not all maps are stable, so rotation only uses maps you list. Set `ROTATION_ENABLED=1` in the conf and
+edit `/var/lib/nzp-server/config/map-rotation.txt` (one map per line, `#` comments, applied live).
+`ROTATION_ORDER=sequential|random`. When a game ends and the server empties, the engine restarts on the next map.
+
 ## Management
 `sudo nzp-server status|logs|restart|stop|update|recreate` - edit the conf, then `recreate`.
 Toggles: `AUTO_UPDATE`, `HOST_AUTO_UPDATE`, `OPEN_FIREWALL` (ufw, private LAN ranges only).
 
 ## Tested / not tested
 Tested natively: updater download/verify/install/idempotence, headless server start, Quake server-info reply.
+Rotation: supervisor relaunch tested with the real engine; the "players left" trigger tested against a stub server only.
 Not tested: the Docker build/run, systemd timer, apt/Docker install steps, and real Vita/3DS clients.
 Unofficial; not affiliated with the NZ:P team.
